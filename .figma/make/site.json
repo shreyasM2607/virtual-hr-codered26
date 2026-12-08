@@ -1,0 +1,10 @@
+{
+  "description": "Manage employee leave requests, approvals, team details, and HR policy questions in one AI-powered platform for employees and HR teams.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
