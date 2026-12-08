@@ -19,3 +19,20 @@ logs/
 # beside it.
 /.plugins/
 /.opencode-skills/
+
+# Python virtual environments
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# ChromaDB local storage
+chroma_db/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
