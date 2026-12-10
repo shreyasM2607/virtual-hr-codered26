@@ -1,8 +1,12 @@
 
+import redis
 import os
+import uuid
+
 from dotenv import load_dotenv
 from google import genai
 from contextlib import asynccontextmanager
+from pydantic import BaseModel
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from sentence_transformers import SentenceTransformer
 import chromadb
 import fitz
+
 load_dotenv()
+
 
 # Initialize resources once when the API starts
 @asynccontextmanager
@@ -18,9 +24,11 @@ async def lifespan(app: FastAPI):
     app.state.embedding_model = SentenceTransformer(
         "all-MiniLM-L6-v2"
     )
+
     app.state.gemini_client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
+        api_key=os.getenv("GEMINI_API_KEY")
     )
+
     app.state.chroma_client = chromadb.PersistentClient(
         path="./chroma_db"
     )
@@ -30,6 +38,19 @@ async def lifespan(app: FastAPI):
             name="hr_policies"
         )
     )
+
+    redis_url = os.getenv("REDIS_URL")
+
+    if not redis_url:
+        raise RuntimeError("REDIS_URL is missing from .env")
+
+    app.state.redis = redis.from_url(
+        redis_url,
+        decode_responses=True
+    )
+
+    app.state.redis.ping()
+    print("Redis connected successfully!")
 
     yield
 
@@ -42,7 +63,13 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+    "http://localhost:8443",
+    "https://localhost:8443",
+    "http://127.0.0.1:8443",
+    "https://127.0.0.1:8443",
+    "http://localhost:5173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -120,8 +147,6 @@ async def upload_document(file: UploadFile = File(...)):
 
         embeddings = model.encode(texts).tolist()
 
-        import uuid
-
         ids = [str(uuid.uuid4()) for _ in chunks]
 
         metadata = [
@@ -153,6 +178,8 @@ async def upload_document(file: UploadFile = File(...)):
         "total_chunks": len(chunks),
         "message": "PDF successfully processed and stored"
     }
+
+
 @app.get("/search")
 def search_documents(question: str):
     model = app.state.embedding_model
@@ -171,11 +198,10 @@ def search_documents(question: str):
         "metadata": results["metadatas"][0]
     }
 
-from pydantic import BaseModel
-
 
 class ChatRequest(BaseModel):
     question: str
+    session_id: str
 
 
 @app.post("/chat")
@@ -183,6 +209,15 @@ def chat(request: ChatRequest):
     model = app.state.embedding_model
     collection = app.state.collection
     gemini = app.state.gemini_client
+    redis_client = app.state.redis
+
+    session_key = f"chat:{request.session_id}"
+
+    history = redis_client.lrange(session_key, -6, -1)
+    conversation_history = "\n".join(history)
+
+    if not conversation_history:
+        conversation_history = "No previous conversation."
 
     # Convert question into embedding
     question_embedding = model.encode(
@@ -209,24 +244,95 @@ def chat(request: ChatRequest):
     prompt = f"""
     You are a helpful HR assistant.
 
-    Answer the user's question using ONLY the context below.
+    Use the conversation history to understand follow-up questions.
+    Answer using ONLY the HR document context below.
     If the answer is not present in the context, say you don't
     have enough information.
 
-    Context:
+    Previous conversation:
+    {conversation_history}
+
+    HR document context:
     {context}
 
-    User question:
+    Current user question:
     {request.question}
     """
 
     response = gemini.models.generate_content(
-        model="gemini-3.5-flash",
+        model="gemini-3.6-flash",
         contents=prompt
+    )
+
+    print("Actual model used:", response.model_version)
+
+    # Extract Gemini token usage
+    usage = response.usage_metadata
+
+    input_tokens = (
+        usage.prompt_token_count or 0 if usage else 0
+    )
+
+    visible_output_tokens = (
+        usage.candidates_token_count or 0 if usage else 0
+    )
+
+    thinking_tokens = (
+        getattr(usage, "thoughts_token_count", 0) or 0
+        if usage else 0
+    )
+
+    # Thinking tokens are billed as output tokens
+    output_tokens = visible_output_tokens + thinking_tokens
+
+    total_tokens = input_tokens + output_tokens
+
+    # Estimated Gemini 3.6 Flash paid-tier cost
+    input_cost = input_tokens * 0.75 / 1_000_000
+    output_cost = output_tokens * 3.75 / 1_000_000
+
+    request_cost = input_cost + output_cost
+
+    # Store cumulative usage for this conversation
+    usage_key = f"usage:{request.session_id}"
+
+    redis_client.hincrby(
+        usage_key, "input_tokens", input_tokens
+    )
+
+    redis_client.hincrby(
+        usage_key, "output_tokens", output_tokens
+    )
+
+    redis_client.hincrby(
+        usage_key, "thinking_tokens", thinking_tokens
+    )
+
+    redis_client.hincrby(
+        usage_key, "total_tokens", total_tokens
+    )
+
+    redis_client.hincrbyfloat(
+        usage_key, "cost_usd", request_cost
+    )
+
+    # Store conversation history
+    redis_client.rpush(
+        session_key,
+        f"User: {request.question}",
+        f"Assistant: {response.text}"
     )
 
     return {
         "question": request.question,
         "answer": response.text,
-        "sources": metadata
+        "sources": list({(item.get("filename"), item.get("page")): item for item in metadata }.values()),
+        "usage": {
+            "input_tokens": input_tokens,
+            "visible_output_tokens": visible_output_tokens,
+            "thinking_tokens": thinking_tokens,
+            "billable_output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "estimated_cost_usd": round(request_cost, 8)
+        }
     }

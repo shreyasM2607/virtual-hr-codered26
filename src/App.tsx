@@ -203,7 +203,7 @@ function Assistant({ messages, ask }: { messages: Message[]; ask: (question: str
         <div className="flex items-start gap-2"><Tile icon="sparkles"/><div className="panel max-w-[88%] p-4"><p className="leading-relaxed">{m.text}</p>{m.source && <span className="badge indigo mt-3">Source: HR Handbook {m.source}</span>}</div></div>
       </div>)}</div>
     </div>
-    <form onSubmit={submit} className="border-t border-slate-200 p-4"><div className="flex gap-2"><span className="energy-field min-w-0 flex-1"><input aria-label="Your policy question" className="control block w-full" placeholder="Ask about an HR policy…" value={draft} onChange={e => setDraft(e.target.value)} maxLength={500}/></span><button type="submit" className="button primary" disabled={!draft.trim()} aria-label="Send question"><Icon name="send" size={18}/></button></div><p className="mt-2 text-sm muted">Demo assistant · Answers from the sample HR handbook.</p></form>
+    <form onSubmit={submit} className="border-t border-slate-200 p-4"><div className="flex gap-2"><span className="energy-field min-w-0 flex-1"><input aria-label="Your policy question" className="control block w-full" placeholder="Ask about an HR policy…" value={draft} onChange={e => setDraft(e.target.value)} maxLength={500}/></span><button type="submit" className="button primary" disabled={!draft.trim()} aria-label="Send question"><Icon name="send" size={18}/></button></div><p className="mt-2 text-sm muted">Connected to the HR policy assistant · Answers retrieved from your uploaded handbook.</p></form>
   </section>
 }
 
@@ -254,7 +254,8 @@ export default function App() {
   const [notice, setNotice] = useState('')
   const [burst, setBurst] = useState<EnergyBurst | null>(null)
   const energySequence = useRef(0)
-  const [messages, setMessages] = useState<Message[]>([{ question: policies[0].prompt, text: policies[0].text, source: policies[0].source }])
+  const [messages, setMessages] = useState<Message[]>([])
+  const [sessionId] = useState(() => crypto.randomUUID())
   const requestButton = useRef<HTMLButtonElement>(null)
   const menuButton = useRef<HTMLButtonElement>(null)
   const notificationButton = useRef<HTMLButtonElement>(null)
@@ -297,9 +298,37 @@ export default function App() {
   }
   function closeRequest() { setRequestOpen(false); requestAnimationFrame(() => requestButton.current?.focus()) }
   function closeNotifications() { setNotifications(false); notificationButton.current?.focus() }
-  function ask(question: string) {
-    const match = policies.find(p => p.match.test(question))
-    setMessages(previous => [...previous, { question, text: match?.text ?? 'I couldn’t find a matching section in the sample handbook. Try asking about sick leave, annual leave, remote work, or parental leave. For other topics, contact your People team.', source: match?.source }])
+  async function ask(question: string) {
+    try {
+      const response = await fetch('http://127.0.0.1:8000/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, session_id: sessionId }),
+      })
+
+      const data = await response.json()
+      if (!response.ok) {
+        const detail = typeof data.detail === 'string' ? data.detail : `Backend error: ${response.status}`
+        throw new Error(detail)
+      }
+
+      const sourcePages: string[] = Array.isArray(data.sources)
+        ? Array.from(new Set(data.sources.map((source: { filename?: string; page?: number }) =>
+            `${source.filename ?? 'HR Handbook'}${source.page ? ` · p. ${source.page}` : ''}`
+          )))
+        : []
+
+      setMessages(previous => [...previous, {
+        question,
+        text: data.answer ?? 'No answer was returned by the assistant.',
+        source: sourcePages.join(', '),
+      }])
+    } catch (error) {
+      setMessages(previous => [...previous, {
+        question,
+        text: error instanceof Error ? `Connection error: ${error.message}` : 'Could not connect to the HR assistant.',
+      }])
+    }
   }
   function decide(id: number, status: 'Approved' | 'Rejected') {
     setRequests(previous => previous.map(l => l.id === id ? { ...l, status } : l))
