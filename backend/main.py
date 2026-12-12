@@ -148,58 +148,61 @@ def get_metrics():
     llm_generation_requests = int(number("llm_generation_requests"))
     ingestion_embedding_batches = int(number("ingestion_embedding_batches"))
     document_uploads = int(number("document_uploads"))
+    document_processing_requests = int(number("document_processing_requests"))
+    vector_insert_requests = int(number("vector_insert_requests"))
+
+    total_local_processing_time_ms = (
+        number("total_question_embedding_time_ms")
+        + number("total_cache_lookup_time_ms")
+        + number("stage_v2_total_retrieval_time_ms")
+        + number("stage_v2_total_reranking_time_ms")
+        + number("total_prompt_preparation_time_ms")
+        + number("total_ingestion_embedding_time_ms")
+        + number("total_document_processing_time_ms")
+        + number("total_vector_insert_time_ms")
+    )
+
+    total_api_cost_usd = number("total_api_cost_usd")
+    estimated_cost_saved_usd = number("estimated_cost_saved_usd")
+    estimated_api_cost_without_cache = (
+        total_api_cost_usd + estimated_cost_saved_usd
+    )
+    cache_api_savings_percent = (
+        estimated_cost_saved_usd / estimated_api_cost_without_cache * 100
+    ) if estimated_api_cost_without_cache else 0.0
 
     return {
         "chat_requests": chat_requests,
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,
-        "cache_hit_rate_percent": round(
-            cache_hits / chat_requests * 100, 2
-        ) if chat_requests else 0,
+        "cache_hit_rate_percent": round(cache_hits / chat_requests * 100, 2) if chat_requests else 0,
         "llm_requests": llm_requests,
-        "total_api_cost_usd": round(number("total_api_cost_usd"), 10),
-        "estimated_cost_saved_usd": round(
-            number("estimated_cost_saved_usd"), 10
+        "total_api_cost_usd": round(total_api_cost_usd, 10),
+        "estimated_cost_saved_usd": round(estimated_cost_saved_usd, 10),
+        "estimated_api_cost_without_cache_usd": round(
+            estimated_api_cost_without_cache, 10
         ),
-        "average_response_time_ms": round(
-            number("total_response_time_ms") / chat_requests, 2
-        ) if chat_requests else 0,
-        "average_retrieval_time_ms": round(
-            number("stage_v2_total_retrieval_time_ms") / retrieval_requests, 2
-        ) if retrieval_requests else 0,
-        "average_reranking_time_ms": round(
-            number("stage_v2_total_reranking_time_ms") / reranking_requests, 2
-        ) if reranking_requests else 0,
+        "cache_api_savings_percent": round(cache_api_savings_percent, 2),
+        "average_response_time_ms": round(number("total_response_time_ms") / chat_requests, 2) if chat_requests else 0,
+        "average_retrieval_time_ms": round(number("stage_v2_total_retrieval_time_ms") / retrieval_requests, 2) if retrieval_requests else 0,
+        "average_reranking_time_ms": round(number("stage_v2_total_reranking_time_ms") / reranking_requests, 2) if reranking_requests else 0,
         "embedding_requests": embedding_requests,
-        "average_question_embedding_time_ms": round(
-            number("total_question_embedding_time_ms") / embedding_requests, 2
-        ) if embedding_requests else 0,
+        "average_question_embedding_time_ms": round(number("total_question_embedding_time_ms") / embedding_requests, 2) if embedding_requests else 0,
         "cache_lookup_requests": cache_lookup_requests,
-        "average_cache_lookup_time_ms": round(
-            number("total_cache_lookup_time_ms") / cache_lookup_requests, 2
-        ) if cache_lookup_requests else 0,
+        "average_cache_lookup_time_ms": round(number("total_cache_lookup_time_ms") / cache_lookup_requests, 2) if cache_lookup_requests else 0,
         "reranking_requests": reranking_requests,
         "prompt_preparation_requests": prompt_preparation_requests,
-        "average_prompt_preparation_time_ms": round(
-            number("total_prompt_preparation_time_ms") / prompt_preparation_requests, 2
-        ) if prompt_preparation_requests else 0,
+        "average_prompt_preparation_time_ms": round(number("total_prompt_preparation_time_ms") / prompt_preparation_requests, 2) if prompt_preparation_requests else 0,
         "llm_generation_requests": llm_generation_requests,
-        "average_llm_generation_time_ms": round(
-            number("total_llm_generation_time_ms") / llm_generation_requests, 2
-        ) if llm_generation_requests else 0,
+        "average_llm_generation_time_ms": round(number("total_llm_generation_time_ms") / llm_generation_requests, 2) if llm_generation_requests else 0,
         "document_uploads": document_uploads,
+        "document_processing_requests": document_processing_requests,
+        "average_document_processing_time_ms": round(number("total_document_processing_time_ms") / document_processing_requests, 2) if document_processing_requests else 0,
+        "vector_insert_requests": vector_insert_requests,
+        "average_vector_insert_time_ms": round(number("total_vector_insert_time_ms") / vector_insert_requests, 2) if vector_insert_requests else 0,
         "ingestion_embedding_batches": ingestion_embedding_batches,
-        "average_ingestion_embedding_time_ms": round(
-            number("total_ingestion_embedding_time_ms") / ingestion_embedding_batches, 2
-        ) if ingestion_embedding_batches else 0,
-        "total_local_processing_time_ms": round(
-            number("total_question_embedding_time_ms")
-            + number("total_cache_lookup_time_ms")
-            + number("stage_v2_total_retrieval_time_ms")
-            + number("stage_v2_total_reranking_time_ms")
-            + number("total_prompt_preparation_time_ms")
-            + number("total_ingestion_embedding_time_ms"), 2
-        )
+        "average_ingestion_embedding_time_ms": round(number("total_ingestion_embedding_time_ms") / ingestion_embedding_batches, 2) if ingestion_embedding_batches else 0,
+        "total_local_processing_time_ms": round(total_local_processing_time_ms, 2),
     }
 
 
@@ -213,7 +216,7 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
     contents = await file.read()
-
+    document_processing_started = time.perf_counter()
     try:
         document = fitz.open(
             stream=contents,
@@ -240,8 +243,23 @@ async def upload_document(file: UploadFile = File(...)):
                 detail="No readable text found in this PDF"
             )
 
-        model = app.state.embedding_model
+        document_processing_time_ms = (
+            time.perf_counter() - document_processing_started
+        ) * 1000
+
+        metrics_key = "metrics:global"
+        app.state.redis.hincrby(
+            metrics_key, "document_processing_requests", 1
+        )
+        app.state.redis.hincrbyfloat(
+            metrics_key,
+            "total_document_processing_time_ms",
+            document_processing_time_ms
+        )
+
+        model = app.state.embedding_model     
         collection = app.state.collection
+
 
         texts = [chunk["text"] for chunk in chunks]
 
@@ -266,11 +284,26 @@ async def upload_document(file: UploadFile = File(...)):
             for chunk in chunks
         ]
 
+        vector_insert_started = time.perf_counter()
+
         collection.add(
             ids=ids,
             documents=texts,
             embeddings=embeddings,
             metadatas=metadata
+        )
+
+        vector_insert_time_ms = (
+            time.perf_counter() - vector_insert_started
+        ) * 1000
+
+        app.state.redis.hincrby(
+            metrics_key, "vector_insert_requests", 1
+        )
+        app.state.redis.hincrbyfloat(
+            metrics_key,
+            "total_vector_insert_time_ms",
+            vector_insert_time_ms
         )
 
     except HTTPException:
@@ -313,6 +346,8 @@ def search_documents(question: str):
 class ChatRequest(BaseModel):
     question: str
     session_id: str
+    # off = normal app traffic; the other modes isolate benchmark paths.
+    benchmark_mode: str = "off"
 
 
 
@@ -493,6 +528,18 @@ def generate_with_groq(groq_client, model_name, prompt):
 
 @app.post("/chat")
 def chat(request: ChatRequest):
+    allowed_benchmark_modes = (
+        "off", "baseline", "optimized", "rerank_off", "rerank_on"
+    )
+    if request.benchmark_mode not in allowed_benchmark_modes:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "benchmark_mode must be 'off', 'baseline', 'optimized', "
+                "'rerank_off', or 'rerank_on'"
+            )
+        )
+
     request_started = time.perf_counter()
     model = app.state.embedding_model
     collection = app.state.collection
@@ -501,7 +548,14 @@ def chat(request: ChatRequest):
     groq_model = app.state.groq_model
     redis_client = app.state.redis
     cache_collection = app.state.cache_collection
-    metrics_key = "metrics:global"
+    # Keep both benchmark paths separate from normal app metrics.
+    metrics_key = {
+        "off": "metrics:global",
+        "baseline": "metrics:benchmark_baseline",
+        "optimized": "metrics:benchmark_optimized",
+        "rerank_off": "metrics:benchmark_rerank_off",
+        "rerank_on": "metrics:benchmark_rerank_on",
+    }[request.benchmark_mode]
     session_key = f"chat:{request.session_id}"
 
     redis_client.hincrby(metrics_key, "chat_requests", 1)
@@ -525,8 +579,10 @@ def chat(request: ChatRequest):
     cached = None
     cache_lookup_time_ms = 0.0
 
-    # Check semantic cache only for standalone, recognized topics.
-    if not has_history and question_topic:
+    # Only normal/optimized traffic uses the semantic cache. The reranking
+    # benchmark modes always bypass cache so both paths call the LLM.
+    cache_enabled = request.benchmark_mode in ("off", "optimized")
+    if cache_enabled and not has_history and question_topic:
         cache_lookup_started = time.perf_counter()
         cached = find_cached_answer(
             cache_collection, question_embedding, question_topic
@@ -566,6 +622,7 @@ def chat(request: ChatRequest):
                 "estimated_cost_usd": 0
             },
             "cache_hit": True,
+            "benchmark_mode": "optimized" if request.benchmark_mode != "baseline" else "baseline",
             "performance": {
                 "response_time_ms": round(response_time_ms, 2),
                 "embedding_time_ms": round(embedding_time_ms, 2),
@@ -576,7 +633,8 @@ def chat(request: ChatRequest):
             }
         }
 
-    redis_client.hincrby(metrics_key, "cache_misses", 1)
+    if cache_enabled:
+        redis_client.hincrby(metrics_key, "cache_misses", 1)
 
     # Stage 1: Retrieve a wider candidate set from ChromaDB.
     retrieval_started = time.perf_counter()
@@ -593,40 +651,46 @@ def chat(request: ChatRequest):
     candidate_documents = results["documents"][0] or []
     candidate_metadata = results["metadatas"][0] or []
 
-    # Stage 2: Rerank candidates with a local cross-encoder.
-    # This uses local CPU inference, not an external LLM API call.
-    reranking_started = time.perf_counter()
-    reranker = app.state.reranker
-
-    if candidate_documents:
-        pairs = [
-            (request.question, document)
-            for document in candidate_documents
-        ]
-        scores = reranker.predict(pairs)
-        ranked_indices = sorted(
-            range(len(candidate_documents)),
-            key=lambda index: float(scores[index]),
-            reverse=True
-        )[:3]
-
-        documents = [
-            candidate_documents[index] for index in ranked_indices
-        ]
-        metadata = [
-            candidate_metadata[index] for index in ranked_indices
-        ]
+    # In the isolated reranking benchmark, both modes retrieve the same top 10
+    # candidates and generate an LLM answer. Only rerank_on applies CrossEncoder.
+    # The original baseline mode also keeps its no-reranking behavior.
+    if request.benchmark_mode in ("baseline", "rerank_off"):
+        documents = candidate_documents[:3]
+        metadata = candidate_metadata[:3]
+        reranking_time_ms = 0.0
     else:
-        documents = []
-        metadata = []
+        reranking_started = time.perf_counter()
+        reranker = app.state.reranker
 
-    reranking_time_ms = (
-        time.perf_counter() - reranking_started
-    ) * 1000
-    redis_client.hincrbyfloat(
-        metrics_key, "stage_v2_total_reranking_time_ms", reranking_time_ms
-    )
-    redis_client.hincrby(metrics_key, "reranking_requests", 1)
+        if candidate_documents:
+            pairs = [
+                (request.question, document)
+                for document in candidate_documents
+            ]
+            scores = reranker.predict(pairs)
+            ranked_indices = sorted(
+                range(len(candidate_documents)),
+                key=lambda index: float(scores[index]),
+                reverse=True
+            )[:3]
+
+            documents = [
+                candidate_documents[index] for index in ranked_indices
+            ]
+            metadata = [
+                candidate_metadata[index] for index in ranked_indices
+            ]
+        else:
+            documents = []
+            metadata = []
+
+        reranking_time_ms = (
+            time.perf_counter() - reranking_started
+        ) * 1000
+        redis_client.hincrbyfloat(
+            metrics_key, "stage_v2_total_reranking_time_ms", reranking_time_ms
+        )
+        redis_client.hincrby(metrics_key, "reranking_requests", 1)
 
     # Stage 3: Prepare the context and final prompt.
     prompt_preparation_started = time.perf_counter()
@@ -739,13 +803,9 @@ def chat(request: ChatRequest):
         for item in metadata
     }.values())
 
-    # Cache successful answers to standalone questions.
-    print("CACHE DEBUG:", {
-    "session_id": request.session_id,
-    "has_history": has_history,
-    "question_topic": question_topic
-       })
-    if not has_history and question_topic:
+    # Cache only normal/optimized standalone answers. Never cache isolated
+    # benchmark requests; this keeps reranking comparisons independent.
+    if cache_enabled and not has_history and question_topic:
         cache_collection.add(
             ids=[str(uuid.uuid4())],
             embeddings=[question_embedding],
@@ -769,6 +829,7 @@ def chat(request: ChatRequest):
         "question": request.question,
         "answer": result["answer"],
         "cache_hit": False,
+        "benchmark_mode": request.benchmark_mode if request.benchmark_mode != "off" else "normal",
         "provider": provider,
         "model": model_used,
         "sources": sources,
