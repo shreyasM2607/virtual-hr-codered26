@@ -185,6 +185,17 @@ function Queue({ pending, decide }: { pending: Leave[]; decide: (id: number, sta
 }
 
 type Message = { question: string; text: string; source?: string }
+type BackendMetrics = {
+  chat_requests: number
+  cache_hits: number
+  cache_misses: number
+  cache_hit_rate_percent: number
+  llm_requests: number
+  total_api_cost_usd: number
+  estimated_cost_saved_usd: number
+  average_response_time_ms: number
+  average_retrieval_time_ms: number
+}
 function Assistant({ messages, ask }: { messages: Message[]; ask: (question: string) => void }) {
   const [draft, setDraft] = useState('')
   const thread = useRef<HTMLDivElement>(null)
@@ -257,6 +268,8 @@ export default function App() {
   const [burst, setBurst] = useState<EnergyBurst | null>(null)
   const energySequence = useRef(0)
   const [messages, setMessages] = useState<Message[]>([])
+  const [backendMetrics, setBackendMetrics] = useState<BackendMetrics | null>(null)
+  const [metricsError, setMetricsError] = useState(false)
   const [sessionId] = useState(() => crypto.randomUUID())
   const requestButton = useRef<HTMLButtonElement>(null)
   const menuButton = useRef<HTMLButtonElement>(null)
@@ -274,6 +287,22 @@ export default function App() {
   const recentDecisions = decisionIds.flatMap(id => mine.filter(r => r.id === id))
   const greetingDate = current.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })
 
+  useEffect(() => {
+    let active = true
+    async function loadMetrics() {
+      try {
+        const response = await fetch('http://127.0.0.1:8000/metrics')
+        if (!response.ok) throw new Error('Metrics unavailable')
+        const data: BackendMetrics = await response.json()
+        if (active) { setBackendMetrics(data); setMetricsError(false) }
+      } catch {
+        if (active) setMetricsError(true)
+      }
+    }
+    loadMetrics()
+    const interval = window.setInterval(loadMetrics, 10000)
+    return () => { active = false; window.clearInterval(interval) }
+  }, [])
   useEffect(() => {
     if (!notice) return
     const timer = window.setTimeout(() => setNotice(''), 4200)
@@ -428,6 +457,21 @@ export default function App() {
               <Metric icon="calendarCheck" tone="green" title="Approved Leaves" value={taken} unit={taken === 1 ? 'Day taken' : 'Days taken'} footer={<Badge status="Approved"/>}/>
             </>}
           </div>
+          <section className="panel overflow-hidden">
+            <div className="section-head"><div><h2>AI Assistant Performance</h2><p>Live backend metrics · refreshes every 10 seconds</p></div><span className={`badge ${metricsError ? 'amber' : 'green'}`}>{metricsError ? 'Backend unavailable' : backendMetrics ? 'Live metrics' : 'Loading metrics'}</span></div>
+            {backendMetrics ? <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
+              {[
+                ['Chat requests', backendMetrics.chat_requests.toLocaleString()],
+                ['Cache hit rate', `${backendMetrics.cache_hit_rate_percent.toFixed(1)}%`],
+                ['Cache hits / misses', `${backendMetrics.cache_hits} / ${backendMetrics.cache_misses}`],
+                ['LLM requests', backendMetrics.llm_requests.toLocaleString()],
+                ['API cost', `$${backendMetrics.total_api_cost_usd.toFixed(6)}`],
+                ['Estimated savings', `$${backendMetrics.estimated_cost_saved_usd.toFixed(6)}`],
+                ['Avg. response', `${backendMetrics.average_response_time_ms.toFixed(0)} ms`],
+                ['Avg. retrieval', `${backendMetrics.average_retrieval_time_ms.toFixed(1)} ms`],
+              ].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3"><p className="text-xs font-medium muted">{label}</p><p className="mt-2 break-words text-xl font-bold tabular-nums text-slate-900">{value}</p></div>)}
+            </div> : <p className="px-5 pb-5 text-sm muted">{metricsError ? 'Could not load metrics. Make sure the FastAPI backend is running on port 8000.' : 'Fetching performance metrics…'}</p>}
+          </section>
           {admin ? <><Queue pending={pending} decide={decide}/><Directory onLeave={onLeave}/></> : <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.86fr)_minmax(0,1fr)]">
             <LeaveTable requests={mine} go={() => go('leaves')}/>
             <div className="grid gap-5 sm:grid-cols-2 md:grid-cols-1 min-[940px]:grid-cols-2 xl:grid-cols-1"><Announcements/><AssistantShortcut open={() => go('assistant')}/></div>
