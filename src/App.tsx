@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import LandingPage, { Brand } from './LandingPage'
 
 const paths = {
   dashboard: <><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></>,
@@ -243,6 +244,7 @@ type EnergyBurst = { id: number; top: number; left: number; width: number; heigh
 const allowsEnergyMotion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 export default function App() {
+  const [view, setView] = useState<'landing' | 'dashboard'>('landing')
   const [page, setPage] = useState<Page>('dashboard')
   const [role, setRole] = useState<'employee' | 'admin'>('employee')
   const [requests, setRequests] = useState(seed)
@@ -342,6 +344,23 @@ export default function App() {
     ? (admin ? 'Manage your people, review requests, and see who’s away.' : 'Here’s what’s happening with your leave and company updates.')
     : page === 'leaves' ? 'View your time off and manage your leave requests.' : page === 'directory' ? 'Find colleagues across the company.' : 'Find answers in your company’s HR handbook.'
 
+  if (view === 'landing') {
+    return (
+      <LandingPage
+        onGoHome={() => {
+          setView('landing')
+          window.scrollTo(0, 0)
+        }}
+        onOpenDashboard={nextRole => {
+          if (nextRole) setRole(nextRole)
+          setPage('dashboard')
+          setView('dashboard')
+          window.scrollTo(0, 0)
+        }}
+      />
+    )
+  }
+
   return <div className="min-h-screen" onInputCapture={e => {
     if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) return
     if (allowsEnergyMotion()) e.target.closest('.energy-field')?.setAttribute('data-energized', '')
@@ -367,7 +386,7 @@ export default function App() {
     </div>
     {menuOpen && <button aria-label="Close navigation" className="fixed top-16 right-0 bottom-0 left-[240px] z-30 bg-slate-900/35 md:hidden" onClick={() => { setMenuOpen(false); menuButton.current?.focus() }}/>}
     <aside id="sidebar" aria-label="Workspace navigation" className={`${menuOpen ? 'flex' : 'hidden'} glass-surface fixed left-0 top-16 bottom-0 z-40 w-[240px] flex-col border-r md:top-0 md:flex`}>
-      <button onClick={() => go('dashboard')} className="hidden h-16 shrink-0 items-center gap-2.5 border-b border-slate-200 px-6 text-left md:flex"><Brand/></button>
+      <button onClick={() => { setView('landing'); setMenuOpen(false); window.scrollTo(0, 0) }} className="hidden h-16 shrink-0 items-center gap-2.5 border-b border-slate-200 px-6 text-left md:flex" aria-label="Back to VirtualHR Home"><Brand/></button>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 pt-7">
         <p className="mb-2 px-3 text-sm font-semibold tracking-[0.06em] text-slate-600">GENERAL</p>
         <nav className="grid gap-1">{nav.map((item, i) => <button key={item.page} ref={i === 0 ? navFirst : undefined} aria-current={page === item.page ? 'page' : undefined} onClick={() => go(item.page)} className={`nav-item ${page === item.page ? 'selected' : ''}`}><Icon name={item.icon}/>{item.title}</button>)}</nav>
@@ -380,7 +399,7 @@ export default function App() {
       <header className="glass-surface sticky top-0 z-20 flex h-16 items-center justify-between gap-1 border-b px-3 sm:gap-3 sm:px-6 lg:px-8">
         <div className="flex min-w-0 items-center gap-1.5 text-slate-900">
           <button ref={menuButton} className="icon-button md:hidden" aria-label={menuOpen ? 'Close navigation' : 'Open navigation'} aria-expanded={menuOpen} aria-controls="sidebar" onClick={() => setMenuOpen(!menuOpen)}><Icon name={menuOpen ? 'x' : 'menu'}/></button>
-          <div className="hidden items-center gap-2 [&>span:last-child]:hidden min-[375px]:flex min-[470px]:[&>span:last-child]:inline md:hidden"><Brand/></div>
+          <button type="button" onClick={() => { setView('landing'); setMenuOpen(false); window.scrollTo(0, 0) }} aria-label="Back to VirtualHR Home" className="hidden items-center gap-2 [&>span:last-child]:hidden min-[375px]:flex min-[470px]:[&>span:last-child]:inline md:hidden"><Brand/></button>
           <p className="hidden font-semibold md:block">Hi, Alex! <span className="ml-1 font-normal muted">Welcome back.</span></p>
         </div>
         <div className="flex shrink-0 items-center gap-1 sm:gap-2.5">
@@ -423,8 +442,4 @@ export default function App() {
     <div role="status" className={notice ? 'panel fixed right-4 bottom-4 z-50 max-w-[calc(100%-32px)] px-4 py-3 font-medium text-indigo-900' : 'sr-only'}>{notice}</div>
     {requestOpen && <RequestDialog close={closeRequest} save={leave => { setRequests(prev => [leave, ...prev]); setNotice('Leave request submitted for approval.'); closeRequest() }}/>}
   </div>
-}
-
-function Brand() {
-  return <><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[#3730A3] text-white shadow-sm"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M4 6h4l4 8 4-8h4l-7 13h-2L4 6Z" fill="currentColor"/><path d="M14 6h6l-2 4h-6l2-4Z" fill="#a9a4ff"/></svg></span><span className="display-type text-[20px] font-bold tracking-[-0.025em] text-[#1e1b4b]">Virtual<span className="text-[#4338a1]">HR</span></span></>
 }

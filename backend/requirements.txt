@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+pydantic-settings
+google-genai
+groq
+chromadb
+redis
+pypdf
+pymupdf
+sentence-transformers
+scikit-learn
