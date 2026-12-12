@@ -13,7 +13,7 @@ from groq import Groq
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import SentenceTransformer, CrossEncoder
 import chromadb
 import pymupdf as fitz
 
@@ -25,6 +25,10 @@ load_dotenv()
 async def lifespan(app: FastAPI):
     app.state.embedding_model = SentenceTransformer(
         "all-MiniLM-L6-v2"
+    )
+    # Local cross-encoder used to rerank retrieved policy chunks.
+    app.state.reranker = CrossEncoder(
+        "cross-encoder/ms-marco-MiniLM-L-6-v2"
     )
 
     app.state.gemini_client = genai.Client(
@@ -136,6 +140,14 @@ def get_metrics():
     cache_hits = int(number("cache_hits"))
     cache_misses = int(number("cache_misses"))
     llm_requests = int(number("llm_requests"))
+    embedding_requests = int(number("embedding_requests"))
+    cache_lookup_requests = int(number("cache_lookup_requests"))
+    retrieval_requests = int(number("retrieval_requests"))
+    reranking_requests = int(number("reranking_requests"))
+    prompt_preparation_requests = int(number("prompt_preparation_requests"))
+    llm_generation_requests = int(number("llm_generation_requests"))
+    ingestion_embedding_batches = int(number("ingestion_embedding_batches"))
+    document_uploads = int(number("document_uploads"))
 
     return {
         "chat_requests": chat_requests,
@@ -153,8 +165,41 @@ def get_metrics():
             number("total_response_time_ms") / chat_requests, 2
         ) if chat_requests else 0,
         "average_retrieval_time_ms": round(
-            number("total_retrieval_time_ms") / cache_misses, 2
-        ) if cache_misses else 0
+            number("stage_v2_total_retrieval_time_ms") / retrieval_requests, 2
+        ) if retrieval_requests else 0,
+        "average_reranking_time_ms": round(
+            number("stage_v2_total_reranking_time_ms") / reranking_requests, 2
+        ) if reranking_requests else 0,
+        "embedding_requests": embedding_requests,
+        "average_question_embedding_time_ms": round(
+            number("total_question_embedding_time_ms") / embedding_requests, 2
+        ) if embedding_requests else 0,
+        "cache_lookup_requests": cache_lookup_requests,
+        "average_cache_lookup_time_ms": round(
+            number("total_cache_lookup_time_ms") / cache_lookup_requests, 2
+        ) if cache_lookup_requests else 0,
+        "reranking_requests": reranking_requests,
+        "prompt_preparation_requests": prompt_preparation_requests,
+        "average_prompt_preparation_time_ms": round(
+            number("total_prompt_preparation_time_ms") / prompt_preparation_requests, 2
+        ) if prompt_preparation_requests else 0,
+        "llm_generation_requests": llm_generation_requests,
+        "average_llm_generation_time_ms": round(
+            number("total_llm_generation_time_ms") / llm_generation_requests, 2
+        ) if llm_generation_requests else 0,
+        "document_uploads": document_uploads,
+        "ingestion_embedding_batches": ingestion_embedding_batches,
+        "average_ingestion_embedding_time_ms": round(
+            number("total_ingestion_embedding_time_ms") / ingestion_embedding_batches, 2
+        ) if ingestion_embedding_batches else 0,
+        "total_local_processing_time_ms": round(
+            number("total_question_embedding_time_ms")
+            + number("total_cache_lookup_time_ms")
+            + number("stage_v2_total_retrieval_time_ms")
+            + number("stage_v2_total_reranking_time_ms")
+            + number("total_prompt_preparation_time_ms")
+            + number("total_ingestion_embedding_time_ms"), 2
+        )
     }
 
 
@@ -200,7 +245,16 @@ async def upload_document(file: UploadFile = File(...)):
 
         texts = [chunk["text"] for chunk in chunks]
 
+        ingestion_embedding_started = time.perf_counter()
         embeddings = model.encode(texts).tolist()
+        ingestion_embedding_time_ms = (
+            time.perf_counter() - ingestion_embedding_started
+        ) * 1000
+        app.state.redis.hincrby("metrics:global", "ingestion_embedding_batches", 1)
+        app.state.redis.hincrbyfloat(
+            "metrics:global", "total_ingestion_embedding_time_ms",
+            ingestion_embedding_time_ms
+        )
 
         ids = [str(uuid.uuid4()) for _ in chunks]
 
@@ -227,6 +281,8 @@ async def upload_document(file: UploadFile = File(...)):
             status_code=400,
             detail=f"Could not process PDF: {str(error)}"
         )
+
+    app.state.redis.hincrby("metrics:global", "document_uploads", 1)
 
     return {
         "filename": file.filename,
@@ -456,14 +512,31 @@ def chat(request: ChatRequest):
         conversation_history = "No previous conversation."
     has_history = bool(history)
 
-    # Embed the question and check semantic cache for standalone questions.
+    # Stage 0: Embed the incoming question.
+    embedding_started = time.perf_counter()
     question_embedding = model.encode(request.question).tolist()
+    embedding_time_ms = (time.perf_counter() - embedding_started) * 1000
+    redis_client.hincrby(metrics_key, "embedding_requests", 1)
+    redis_client.hincrbyfloat(
+        metrics_key, "total_question_embedding_time_ms", embedding_time_ms
+    )
+
     question_topic = get_cache_topic(request.question)
     cached = None
+    cache_lookup_time_ms = 0.0
 
+    # Check semantic cache only for standalone, recognized topics.
     if not has_history and question_topic:
+        cache_lookup_started = time.perf_counter()
         cached = find_cached_answer(
             cache_collection, question_embedding, question_topic
+        )
+        cache_lookup_time_ms = (
+            time.perf_counter() - cache_lookup_started
+        ) * 1000
+        redis_client.hincrby(metrics_key, "cache_lookup_requests", 1)
+        redis_client.hincrbyfloat(
+            metrics_key, "total_cache_lookup_time_ms", cache_lookup_time_ms
         )
 
     if cached:
@@ -495,29 +568,72 @@ def chat(request: ChatRequest):
             "cache_hit": True,
             "performance": {
                 "response_time_ms": round(response_time_ms, 2),
-                "retrieval_time_ms": 0
+                "embedding_time_ms": round(embedding_time_ms, 2),
+                "cache_lookup_time_ms": round(cache_lookup_time_ms, 2),
+                "retrieval_time_ms": 0,
+                "reranking_time_ms": 0,
+                "llm_generation_time_ms": 0
             }
         }
 
     redis_client.hincrby(metrics_key, "cache_misses", 1)
 
-    # Retrieve relevant HR document chunks.
+    # Stage 1: Retrieve a wider candidate set from ChromaDB.
     retrieval_started = time.perf_counter()
     results = collection.query(
         query_embeddings=[question_embedding],
-        n_results=3
+        n_results=10
     )
     retrieval_time_ms = (time.perf_counter() - retrieval_started) * 1000
     redis_client.hincrbyfloat(
-        metrics_key, "total_retrieval_time_ms", retrieval_time_ms
+        metrics_key, "stage_v2_total_retrieval_time_ms", retrieval_time_ms
     )
+    redis_client.hincrby(metrics_key, "retrieval_requests", 1)
 
-    documents = results["documents"][0]
-    metadata = results["metadatas"][0]
+    candidate_documents = results["documents"][0] or []
+    candidate_metadata = results["metadatas"][0] or []
+
+    # Stage 2: Rerank candidates with a local cross-encoder.
+    # This uses local CPU inference, not an external LLM API call.
+    reranking_started = time.perf_counter()
+    reranker = app.state.reranker
+
+    if candidate_documents:
+        pairs = [
+            (request.question, document)
+            for document in candidate_documents
+        ]
+        scores = reranker.predict(pairs)
+        ranked_indices = sorted(
+            range(len(candidate_documents)),
+            key=lambda index: float(scores[index]),
+            reverse=True
+        )[:3]
+
+        documents = [
+            candidate_documents[index] for index in ranked_indices
+        ]
+        metadata = [
+            candidate_metadata[index] for index in ranked_indices
+        ]
+    else:
+        documents = []
+        metadata = []
+
+    reranking_time_ms = (
+        time.perf_counter() - reranking_started
+    ) * 1000
+    redis_client.hincrbyfloat(
+        metrics_key, "stage_v2_total_reranking_time_ms", reranking_time_ms
+    )
+    redis_client.hincrby(metrics_key, "reranking_requests", 1)
+
+    # Stage 3: Prepare the context and final prompt.
+    prompt_preparation_started = time.perf_counter()
     context = ""
     for i, document in enumerate(documents):
         page = metadata[i]["page"]
-        context += f"\n[Page {page}]\n{document}\n"
+        context += f"\\n[Page {page}]\\n{document}\\n"
 
     prompt = f"""
     You are a helpful HR assistant.
@@ -536,23 +652,50 @@ def chat(request: ChatRequest):
     {request.question}
     """
 
-    # Try Gemini first. Use Groq only when Gemini is rate-limited.
+    prompt_preparation_time_ms = (
+        time.perf_counter() - prompt_preparation_started
+    ) * 1000
+    redis_client.hincrby(metrics_key, "prompt_preparation_requests", 1)
+    redis_client.hincrbyfloat(
+        metrics_key, "total_prompt_preparation_time_ms",
+        prompt_preparation_time_ms
+    )
+
+    # Stage 4: Generate the answer with Gemini, falling back to Groq on rate limits.
+    llm_generation_started = time.perf_counter()
     try:
+        # TEMPORARY TEST: simulate Gemini rate limiting
+        #raise Exception("429 RESOURCE_EXHAUSTED simulated")
+
+        # Restore this line after testing:
         result = generate_with_gemini(gemini, prompt)
+
     except Exception as error:
         if not is_rate_limit_error(error):
             raise HTTPException(
                 status_code=502,
                 detail=f"Gemini request failed: {str(error)}"
             )
+
         print("Gemini rate limit reached. Switching to Groq.")
+
         try:
-            result = generate_with_groq(groq_client, groq_model, prompt)
+            result = generate_with_groq(
+                groq_client, groq_model, prompt
+            )
         except Exception as groq_error:
             raise HTTPException(
                 status_code=502,
                 detail=f"Both Gemini and Groq failed. Groq error: {str(groq_error)}"
             )
+
+    llm_generation_time_ms = (
+        time.perf_counter() - llm_generation_started
+    ) * 1000
+    redis_client.hincrby(metrics_key, "llm_generation_requests", 1)
+    redis_client.hincrbyfloat(
+        metrics_key, "total_llm_generation_time_ms", llm_generation_time_ms
+    )
 
     provider = result["provider"]
     model_used = result["model"]
@@ -561,6 +704,7 @@ def chat(request: ChatRequest):
     thinking_tokens = result["thinking_tokens"]
     total_tokens = result["total_tokens"]
     request_cost = calculate_cost(input_tokens, output_tokens, provider)
+
 
     # Existing per-session and per-provider usage accounting.
     usage_key = f"usage:{request.session_id}"
@@ -596,6 +740,11 @@ def chat(request: ChatRequest):
     }.values())
 
     # Cache successful answers to standalone questions.
+    print("CACHE DEBUG:", {
+    "session_id": request.session_id,
+    "has_history": has_history,
+    "question_topic": question_topic
+       })
     if not has_history and question_topic:
         cache_collection.add(
             ids=[str(uuid.uuid4())],
@@ -635,6 +784,11 @@ def chat(request: ChatRequest):
         },
         "performance": {
             "response_time_ms": round(response_time_ms, 2),
-            "retrieval_time_ms": round(retrieval_time_ms, 2)
+            "embedding_time_ms": round(embedding_time_ms, 2),
+            "cache_lookup_time_ms": round(cache_lookup_time_ms, 2),
+            "retrieval_time_ms": round(retrieval_time_ms, 2),
+            "reranking_time_ms": round(reranking_time_ms, 2),
+            "prompt_preparation_time_ms": round(prompt_preparation_time_ms, 2),
+            "llm_generation_time_ms": round(llm_generation_time_ms, 2)
         }
     }
