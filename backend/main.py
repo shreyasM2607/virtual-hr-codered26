@@ -2,18 +2,19 @@
 import redis
 import os
 import uuid
-
+import json
 from dotenv import load_dotenv
 from google import genai
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
+from groq import Groq
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from sentence_transformers import SentenceTransformer
 import chromadb
-import fitz
+import pymupdf as fitz
 
 load_dotenv()
 
@@ -28,6 +29,16 @@ async def lifespan(app: FastAPI):
     app.state.gemini_client = genai.Client(
         api_key=os.getenv("GEMINI_API_KEY")
     )
+    groq_api_key = os.getenv("GROQ_API_KEY")
+
+    if not groq_api_key:
+        raise RuntimeError("GROQ_API_KEY is missing from .env")
+
+    app.state.groq_client = Groq(api_key=groq_api_key)
+    app.state.groq_model = os.getenv(
+        "GROQ_MODEL",
+        "openai/gpt-oss-20b"
+    )
 
     app.state.chroma_client = chromadb.PersistentClient(
         path="./chroma_db"
@@ -38,6 +49,12 @@ async def lifespan(app: FastAPI):
             name="hr_policies"
         )
     )
+    app.state.cache_collection = (
+    app.state.chroma_client.get_or_create_collection(
+        name="hr_semantic_cache",
+        metadata={"hnsw:space": "cosine"}
+       )
+       )    
 
     redis_url = os.getenv("REDIS_URL")
 
@@ -204,13 +221,144 @@ class ChatRequest(BaseModel):
     session_id: str
 
 
+
+def is_rate_limit_error(error):
+    status = (
+        getattr(error, "status_code", None)
+        or getattr(error, "code", None)
+        or getattr(getattr(error, "response", None), "status_code", None)
+    )
+
+    error_text = str(error).upper()
+
+    return (
+      str(status) in ("429", "503")
+      or "RESOURCE_EXHAUSTED" in error_text
+      or "TOO MANY REQUESTS" in error_text
+      or "UNAVAILABLE" in error_text
+   )
+
+
+def calculate_cost(input_tokens, output_tokens, provider):
+    if provider == "gemini":
+        input_rate = float(os.getenv("GEMINI_INPUT_RATE", "0.75"))
+        output_rate = float(os.getenv("GEMINI_OUTPUT_RATE", "3.75"))
+    else:
+        input_rate = float(os.getenv("GROQ_INPUT_RATE", "0.17"))
+        output_rate = float(os.getenv("GROQ_OUTPUT_RATE", "0.36"))
+
+    input_cost = input_tokens * input_rate / 1_000_000
+    output_cost = output_tokens * output_rate / 1_000_000
+
+    return input_cost + output_cost
+
+
+def find_cached_answer(cache_collection, question_embedding):
+    results = cache_collection.query(
+        query_embeddings=[question_embedding],
+        n_results=1,
+        include=["metadatas", "distances"]
+    )
+
+    if not results["ids"][0]:
+        return None
+
+    distance = results["distances"][0][0]
+    print(f"Cache similarity distance: {distance:.4f}")
+    # Lower cosine distance means a closer match.
+    if distance > 0.12:
+        return None
+
+    metadata = results["metadatas"][0][0]
+
+    return {
+        "answer": metadata["answer"],
+        "provider": metadata["provider"],
+        "model": metadata["model"],
+        "sources": json.loads(metadata["sources"])
+    }
+
+
+def generate_with_gemini(gemini, prompt):
+    response = gemini.models.generate_content(
+        model="gemini-3.6-flash",
+        contents=prompt
+    )
+
+    usage = response.usage_metadata
+
+    input_tokens = (
+        getattr(usage, "prompt_token_count", 0) or 0
+        if usage else 0
+    )
+
+    visible_output_tokens = (
+        getattr(usage, "candidates_token_count", 0) or 0
+        if usage else 0
+    )
+
+    thinking_tokens = (
+        getattr(usage, "thoughts_token_count", 0) or 0
+        if usage else 0
+    )
+
+    output_tokens = visible_output_tokens + thinking_tokens
+
+    return {
+        "answer": response.text,
+        "provider": "gemini",
+        "model": response.model_version or "gemini-3.6-flash",
+        "input_tokens": input_tokens,
+        "visible_output_tokens": visible_output_tokens,
+        "thinking_tokens": thinking_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens
+    }
+
+
+def generate_with_groq(groq_client, model_name, prompt):
+    response = groq_client.chat.completions.create(
+        model=model_name,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ]
+    )
+
+    usage = response.usage
+
+    input_tokens = usage.prompt_tokens if usage else 0
+    output_tokens = usage.completion_tokens if usage else 0
+
+    details = getattr(usage, "completion_tokens_details", None)
+    thinking_tokens = (
+        getattr(details, "reasoning_tokens", 0) or 0
+        if details else 0
+    )
+
+    return {
+        "answer": response.choices[0].message.content,
+        "provider": "groq",
+        "model": response.model or model_name,
+        "input_tokens": input_tokens,
+        "visible_output_tokens": output_tokens - thinking_tokens,
+        "thinking_tokens": thinking_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens
+    }
+
+
 @app.post("/chat")
 def chat(request: ChatRequest):
     model = app.state.embedding_model
     collection = app.state.collection
     gemini = app.state.gemini_client
+    groq_client = app.state.groq_client
+    groq_model = app.state.groq_model
     redis_client = app.state.redis
-
+    cache_collection = app.state.cache_collection
     session_key = f"chat:{request.session_id}"
 
     history = redis_client.lrange(session_key, -6, -1)
@@ -218,13 +366,40 @@ def chat(request: ChatRequest):
 
     if not conversation_history:
         conversation_history = "No previous conversation."
-
-    # Convert question into embedding
+    has_history = bool(history)
+    # Embed the current question
     question_embedding = model.encode(
-        request.question
-    ).tolist()
+    request.question
+     ).tolist()
 
-    # Retrieve relevant chunks
+    # Only cache standalone questions, not follow-ups.
+    if not has_history:
+      cached = find_cached_answer(
+        cache_collection,
+        question_embedding
+    )
+
+    if cached:
+        return {
+            "question": request.question,
+            "answer": cached["answer"],
+            "provider": cached["provider"],
+            "model": cached["model"],
+            "sources": cached["sources"],
+            "usage": {
+                "provider": "cache",
+                "model": "semantic-cache",
+                "input_tokens": 0,
+                "visible_output_tokens": 0,
+                "thinking_tokens": 0,
+                "billable_output_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0
+            },
+            "cache_hit": True
+        }
+
+    # Retrieve relevant HR document chunks
     results = collection.query(
         query_embeddings=[question_embedding],
         n_results=3
@@ -233,14 +408,12 @@ def chat(request: ChatRequest):
     documents = results["documents"][0]
     metadata = results["metadatas"][0]
 
-    # Prepare context
     context = ""
 
     for i, document in enumerate(documents):
         page = metadata[i]["page"]
         context += f"\n[Page {page}]\n{document}\n"
 
-    # Ask Gemini to generate an answer
     prompt = f"""
     You are a helpful HR assistant.
 
@@ -259,80 +432,112 @@ def chat(request: ChatRequest):
     {request.question}
     """
 
-    response = gemini.models.generate_content(
-        model="gemini-3.6-flash",
-        contents=prompt
+    # Try Gemini first. Use Groq only when Gemini is rate-limited.
+    try:
+      #  if os.getenv("TEST_GROQ_FALLBACK") == "true":          
+       #   raise HTTPException(
+        #   status_code=429,
+         #  detail="Simulated Gemini rate limit"
+          #)
+
+        result = generate_with_gemini(gemini, prompt)
+
+    except Exception as error:
+        if not is_rate_limit_error(error):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini request failed: {str(error)}"
+            )
+
+        print("Gemini rate limit reached. Switching to Groq.")
+
+        try:
+            result = generate_with_groq(
+                groq_client,
+                groq_model,
+                prompt
+            )
+
+        except Exception as groq_error:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Both Gemini and Groq failed. Groq error: {str(groq_error)}"
+            )
+
+    provider = result["provider"]
+    model_used = result["model"]
+
+    input_tokens = result["input_tokens"]
+    output_tokens = result["output_tokens"]
+    thinking_tokens = result["thinking_tokens"]
+    total_tokens = result["total_tokens"]
+
+    request_cost = calculate_cost(
+        input_tokens,
+        output_tokens,
+        provider
     )
 
-    print("Actual model used:", response.model_version)
-
-    # Extract Gemini token usage
-    usage = response.usage_metadata
-
-    input_tokens = (
-        usage.prompt_token_count or 0 if usage else 0
-    )
-
-    visible_output_tokens = (
-        usage.candidates_token_count or 0 if usage else 0
-    )
-
-    thinking_tokens = (
-        getattr(usage, "thoughts_token_count", 0) or 0
-        if usage else 0
-    )
-
-    # Thinking tokens are billed as output tokens
-    output_tokens = visible_output_tokens + thinking_tokens
-
-    total_tokens = input_tokens + output_tokens
-
-    # Estimated Gemini 3.6 Flash paid-tier cost
-    input_cost = input_tokens * 0.75 / 1_000_000
-    output_cost = output_tokens * 3.75 / 1_000_000
-
-    request_cost = input_cost + output_cost
-
-    # Store cumulative usage for this conversation
+    # Store aggregate usage for the conversation
     usage_key = f"usage:{request.session_id}"
 
-    redis_client.hincrby(
-        usage_key, "input_tokens", input_tokens
-    )
+    redis_client.hincrby(usage_key, "input_tokens", input_tokens)
+    redis_client.hincrby(usage_key, "output_tokens", output_tokens)
+    redis_client.hincrby(usage_key, "thinking_tokens", thinking_tokens)
+    redis_client.hincrby(usage_key, "total_tokens", total_tokens)
+    redis_client.hincrbyfloat(usage_key, "cost_usd", request_cost)
 
-    redis_client.hincrby(
-        usage_key, "output_tokens", output_tokens
-    )
+    # Store provider-specific usage separately
+    provider_key = f"usage:{request.session_id}:{provider}"
 
-    redis_client.hincrby(
-        usage_key, "thinking_tokens", thinking_tokens
-    )
+    redis_client.hincrby(provider_key, "input_tokens", input_tokens)
+    redis_client.hincrby(provider_key, "output_tokens", output_tokens)
+    redis_client.hincrby(provider_key, "thinking_tokens", thinking_tokens)
+    redis_client.hincrby(provider_key, "total_tokens", total_tokens)
+    redis_client.hincrbyfloat(provider_key, "cost_usd", request_cost)
 
-    redis_client.hincrby(
-        usage_key, "total_tokens", total_tokens
-    )
-
-    redis_client.hincrbyfloat(
-        usage_key, "cost_usd", request_cost
-    )
+    redis_client.hincrby(provider_key, "requests", 1)
 
     # Store conversation history
     redis_client.rpush(
         session_key,
         f"User: {request.question}",
-        f"Assistant: {response.text}"
+        f"Assistant: {result['answer']}"
     )
 
+    sources = list({
+        (item.get("filename"), item.get("page")): item
+        for item in metadata
+    }.values())
+    # Cache successful answers to standalone questions.
+    if not has_history:
+      cache_collection.add(
+          ids=[str(uuid.uuid4())],
+          embeddings=[question_embedding],
+          documents=[request.question],
+          metadatas=[{
+            "answer": result["answer"],
+            "provider": provider,
+            "model": model_used,
+            "sources": json.dumps(sources)
+        }]
+    )
+      
     return {
         "question": request.question,
-        "answer": response.text,
-        "sources": list({(item.get("filename"), item.get("page")): item for item in metadata }.values()),
+        "answer": result["answer"],
+        "cache_hit": False,
+        "provider": provider,
+        "model": model_used,
+        "sources": sources,
         "usage": {
+            "provider": provider,
+            "model": model_used,
             "input_tokens": input_tokens,
-            "visible_output_tokens": visible_output_tokens,
+            "visible_output_tokens": result["visible_output_tokens"],
             "thinking_tokens": thinking_tokens,
             "billable_output_tokens": output_tokens,
             "total_tokens": total_tokens,
-            "estimated_cost_usd": round(request_cost, 8)
+            "estimated_cost_usd": round(request_cost, 10)
         }
     }
