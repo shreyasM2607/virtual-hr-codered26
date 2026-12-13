@@ -4,14 +4,18 @@ import os
 import uuid
 import json
 import time
+import hashlib
+from html import escape as html_escape
 from dotenv import load_dotenv
 from google import genai
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
 from groq import Groq
+from openai import OpenAI
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 
 from sentence_transformers import SentenceTransformer, CrossEncoder
 import chromadb
@@ -31,19 +35,36 @@ async def lifespan(app: FastAPI):
         "cross-encoder/ms-marco-MiniLM-L-6-v2"
     )
 
-    app.state.gemini_client = genai.Client(
-        api_key=os.getenv("GEMINI_API_KEY")
-    )
+    # LLM provider order: OpenAI (primary) -> Groq -> Gemini.
+    openai_api_key = os.getenv("OPENAI_API_KEY")
     groq_api_key = os.getenv("GROQ_API_KEY")
+    gemini_api_key = os.getenv("GEMINI_API_KEY")
 
+    if not openai_api_key:
+        raise RuntimeError("OPENAI_API_KEY is missing from .env")
     if not groq_api_key:
         raise RuntimeError("GROQ_API_KEY is missing from .env")
+    if not gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY is missing from .env")
 
+    app.state.openai_client = OpenAI(api_key=openai_api_key)
+    app.state.openai_model = os.getenv("OPENAI_MODEL", "gpt-6-luna")
     app.state.groq_client = Groq(api_key=groq_api_key)
-    app.state.groq_model = os.getenv(
-        "GROQ_MODEL",
-        "openai/gpt-oss-20b"
-    )
+    app.state.groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    app.state.gemini_client = genai.Client(api_key=gemini_api_key)
+    app.state.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+
+    # Demo switch:
+    # off    = normal provider behavior
+    # groq   = simulate OpenAI failure, then use Groq
+    # gemini = simulate OpenAI + Groq failures, then use Gemini
+    demo_force_fallback = os.getenv("DEMO_FORCE_FALLBACK", "off").strip().lower()
+    if demo_force_fallback not in {"off", "groq", "gemini"}:
+        raise RuntimeError(
+            "DEMO_FORCE_FALLBACK must be 'off', 'groq', or 'gemini'"
+        )
+    app.state.demo_force_fallback = demo_force_fallback
+    print(f"Fallback demo mode: {demo_force_fallback}")
 
     app.state.chroma_client = chromadb.PersistentClient(
         path="./chroma_db"
@@ -96,6 +117,55 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def legacy_document_id(filename):
+    """Create a URL-safe stable ID for documents uploaded before document IDs existed."""
+    digest = hashlib.sha256(filename.encode("utf-8")).hexdigest()
+    return f"legacy-{digest}"
+
+
+def invalidate_cached_answers(cache_collection, document_id=None, filename=None):
+    """Remove semantic-cache entries that cite a document being changed or deleted."""
+    cached_records = cache_collection.get(include=["metadatas"])
+    cache_ids_to_delete = []
+
+    for cache_id, cache_metadata in zip(
+        cached_records.get("ids", []),
+        cached_records.get("metadatas", []) or []
+    ):
+        raw_sources = cache_metadata.get("sources", "[]")
+        try:
+            sources = json.loads(raw_sources) if isinstance(raw_sources, str) else raw_sources
+        except (TypeError, ValueError, json.JSONDecodeError):
+            sources = []
+
+        if not isinstance(sources, list):
+            continue
+
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+
+            same_document = (
+                document_id is not None
+                and source.get("document_id") == document_id
+            )
+            same_filename = (
+                filename is not None
+                and source.get("filename") == filename
+            )
+
+            # Filename matching also clears older cache entries created before
+            # document_id was added to source metadata.
+            if same_document or same_filename:
+                cache_ids_to_delete.append(cache_id)
+                break
+
+    if cache_ids_to_delete:
+        cache_collection.delete(ids=cache_ids_to_delete)
+
+    return len(cache_ids_to_delete)
 
 
 # Split text into overlapping chunks
@@ -206,6 +276,225 @@ def get_metrics():
     }
 
 
+@app.get("/documents")
+def list_documents():
+    """List indexed policy PDFs, including documents uploaded before IDs were added."""
+    collection = app.state.collection
+    records = collection.get(include=["metadatas"])
+
+    grouped = {}
+    for metadata in records.get("metadatas", []) or []:
+        if not metadata:
+            continue
+
+        filename = metadata.get("filename") or "Unknown document"
+        document_id = metadata.get("document_id") or legacy_document_id(filename)
+
+        if document_id not in grouped:
+            grouped[document_id] = {
+                "document_id": document_id,
+                "filename": filename,
+                "chunk_count": 0,
+                "pages": set(),
+            }
+
+        grouped[document_id]["chunk_count"] += 1
+        page = metadata.get("page")
+        if page is not None:
+            grouped[document_id]["pages"].add(page)
+
+    documents = []
+    for item in grouped.values():
+        pages = sorted(item["pages"])
+        documents.append({
+            "document_id": item["document_id"],
+            "filename": item["filename"],
+            "chunk_count": item["chunk_count"],
+            "page_count": len(pages),
+            "pages": pages,
+        })
+
+    documents.sort(key=lambda item: item["filename"].lower())
+    return {"documents": documents, "total_documents": len(documents)}
+
+
+@app.get("/source", response_class=HTMLResponse)
+def view_document_source(
+    page: int = 1,
+    document_id: str | None = None,
+    filename: str | None = None,
+):
+    """Open the indexed text for a cited document page in a readable browser view."""
+    if page < 1:
+        raise HTTPException(status_code=400, detail="Page number must be 1 or greater")
+    if not document_id and not filename:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a document_id or filename to open a source",
+        )
+
+    records = app.state.collection.get(include=["documents", "metadatas"])
+    matching_chunks = []
+    resolved_filename = filename or "HR policy document"
+
+    for text, metadata in zip(
+        records.get("documents", []) or [],
+        records.get("metadatas", []) or [],
+    ):
+        if not metadata or metadata.get("page") != page:
+            continue
+
+        stored_filename = metadata.get("filename") or "Unknown document"
+        stored_document_id = metadata.get("document_id")
+        matches_document = (
+            stored_document_id == document_id
+            if document_id
+            else stored_filename == filename
+        )
+        # Support older chunks that predate document_id metadata.
+        if document_id and not stored_document_id and filename:
+            matches_document = (
+                legacy_document_id(stored_filename) == document_id
+                and stored_filename == filename
+            )
+
+        if matches_document:
+            resolved_filename = stored_filename
+            if text:
+                matching_chunks.append(text)
+
+    if not matching_chunks:
+        raise HTTPException(
+            status_code=404,
+            detail="The cited page could not be found. The policy may have been deleted.",
+        )
+
+    safe_filename = html_escape(resolved_filename)
+    safe_chunks = "\n\n".join(
+        f'<pre class="chunk">{html_escape(chunk)}</pre>'
+        for chunk in matching_chunks
+    )
+    html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{safe_filename} · Page {page} · VirtualHR source</title>
+  <style>
+    :root {{ color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #172033; background: #f6f7fb; }}
+    body {{ margin: 0; padding: 32px 18px; }}
+    main {{ max-width: 860px; margin: 0 auto; }}
+    .card {{ background: white; border: 1px solid #e5e7eb; border-radius: 18px; padding: 28px; box-shadow: 0 8px 30px rgba(30, 41, 59, .06); }}
+    .eyebrow {{ color: #5145b8; font-size: 12px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }}
+    h1 {{ margin: 10px 0 6px; font-size: clamp(22px, 4vw, 30px); overflow-wrap: anywhere; }}
+    .meta {{ color: #64748b; margin: 0 0 24px; }}
+    .chunk {{ white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.8; margin: 0 0 16px; padding: 18px; border-radius: 12px; background: #f8fafc; }}
+    .back {{ display: inline-block; margin-top: 18px; color: #4338a8; font-weight: 600; text-decoration: none; }}
+    .back:hover {{ text-decoration: underline; }}
+  </style>
+</head>
+<body>
+  <main>
+    <article class="card">
+      <div class="eyebrow">VirtualHR · Retrieved source</div>
+      <h1>{safe_filename}</h1>
+      <p class="meta">Page {page} · Extracted text indexed for policy search</p>
+      {safe_chunks}
+    </article>
+  </main>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@app.delete("/documents/{document_id}")
+def delete_document(document_id: str):
+    """Delete one policy document's chunks and cached answers that cite it.
+
+    We scan stored metadata instead of relying only on ChromaDB's where filter.
+    This also handles older chunks that were uploaded before document_id metadata
+    was introduced.
+    """
+    collection = app.state.collection
+    all_records = collection.get(include=["metadatas"])
+
+    matching_ids = []
+    matching_metadata = []
+
+    for chunk_id, metadata in zip(
+        all_records.get("ids", []),
+        all_records.get("metadatas", []) or []
+    ):
+        if not metadata:
+            continue
+
+        filename = metadata.get("filename") or "Unknown document"
+        stored_document_id = metadata.get("document_id")
+
+        is_match = (
+            stored_document_id == document_id
+            or (
+                not stored_document_id
+                and legacy_document_id(filename) == document_id
+            )
+        )
+
+        if is_match:
+            matching_ids.append(chunk_id)
+            matching_metadata.append(metadata)
+
+    if not matching_ids:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "Document not found in the active ChromaDB collection. "
+                "Refresh GET /documents and use the exact document_id returned."
+            )
+        )
+
+    filenames = sorted({
+        metadata.get("filename") or "Unknown document"
+        for metadata in matching_metadata
+    })
+
+    # Clear cached answers before removing source chunks, so an outdated answer
+    # cannot be returned from the semantic cache after deletion.
+    cache_entries_deleted = 0
+    try:
+        for filename in filenames:
+            cache_entries_deleted += invalidate_cached_answers(
+                app.state.cache_collection,
+                document_id=document_id,
+                filename=filename,
+            )
+
+        collection.delete(ids=matching_ids)
+
+        # Verify the exact chunk IDs are gone from the active collection.
+        remaining = collection.get(ids=matching_ids, include=["metadatas"])
+        remaining_ids = remaining.get("ids", []) or []
+        if remaining_ids:
+            raise RuntimeError(
+                f"ChromaDB still contains {len(remaining_ids)} of the targeted chunks"
+            )
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not completely delete the document: {str(error)}"
+        )
+
+    return {
+        "message": "Document and its indexed chunks were deleted successfully",
+        "document_id": document_id,
+        "filenames": filenames,
+        "deleted_chunks": len(matching_ids),
+        "deleted_cached_answers": cache_entries_deleted,
+        "remaining_chunks": len(remaining_ids),
+        "original_pdf_saved": False,
+    }
+
+
 @app.post("/upload")
 async def upload_document(file: UploadFile = File(...)):
 
@@ -216,6 +505,7 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
     contents = await file.read()
+    document_id = str(uuid.uuid4())
     document_processing_started = time.perf_counter()
     try:
         document = fitz.open(
@@ -278,6 +568,7 @@ async def upload_document(file: UploadFile = File(...)):
 
         metadata = [
             {
+                "document_id": document_id,
                 "filename": file.filename,
                 "page": chunk["page"]
             }
@@ -315,9 +606,18 @@ async def upload_document(file: UploadFile = File(...)):
             detail=f"Could not process PDF: {str(error)}"
         )
 
+    # A replacement upload with the same filename may contain updated policy
+    # rules, so invalidate older cached answers citing that filename.
+    invalidate_cached_answers(
+        app.state.cache_collection,
+        document_id=document_id,
+        filename=file.filename,
+    )
+
     app.state.redis.hincrby("metrics:global", "document_uploads", 1)
 
     return {
+        "document_id": document_id,
         "filename": file.filename,
         "total_chunks": len(chunks),
         "message": "PDF successfully processed and stored"
@@ -351,25 +651,37 @@ class ChatRequest(BaseModel):
 
 
 
-def is_rate_limit_error(error):
+def is_retryable_provider_error(error):
+    """Return True for temporary provider failures worth falling back from."""
     status = (
         getattr(error, "status_code", None)
         or getattr(error, "code", None)
         or getattr(getattr(error, "response", None), "status_code", None)
     )
+    try:
+        status_code = int(status)
+    except (TypeError, ValueError):
+        status_code = None
 
     error_text = str(error).upper()
-
     return (
-      str(status) in ("429", "503")
-      or "RESOURCE_EXHAUSTED" in error_text
-      or "TOO MANY REQUESTS" in error_text
-      or "UNAVAILABLE" in error_text
-   )
+        status_code in (408, 409, 429, 500, 502, 503, 504)
+        or (status_code is not None and status_code >= 500)
+        or "RESOURCE_EXHAUSTED" in error_text
+        or "TOO MANY REQUESTS" in error_text
+        or "TIMEOUT" in error_text
+        or "TIMED OUT" in error_text
+        or "CONNECTION ERROR" in error_text
+        or "SERVICE UNAVAILABLE" in error_text
+        or "UNAVAILABLE" in error_text
+    )
 
 
 def calculate_cost(input_tokens, output_tokens, provider):
-    if provider == "gemini":
+    if provider == "openai":
+        input_rate = float(os.getenv("OPENAI_INPUT_RATE", "0.10"))
+        output_rate = float(os.getenv("OPENAI_OUTPUT_RATE", "0.50"))
+    elif provider == "gemini":
         input_rate = float(os.getenv("GEMINI_INPUT_RATE", "0.75"))
         output_rate = float(os.getenv("GEMINI_OUTPUT_RATE", "3.75"))
     else:
@@ -455,9 +767,39 @@ def find_cached_answer(cache_collection, question_embedding, question_topic):
     }
 
 
-def generate_with_gemini(gemini, prompt):
+def generate_with_openai(openai_client, model_name, prompt):
+    # GPT-6 Luna supports Chat Completions with reasoning_effort="none".
+    response = openai_client.chat.completions.create(
+        model=model_name,
+        messages=[{"role": "user", "content": prompt}],
+        reasoning_effort="none",
+    )
+    usage = response.usage
+    input_tokens = usage.prompt_tokens if usage else 0
+    output_tokens = usage.completion_tokens if usage else 0
+    details = getattr(usage, "completion_tokens_details", None) if usage else None
+    thinking_tokens = (
+        getattr(details, "reasoning_tokens", 0) or 0 if details else 0
+    )
+    answer = response.choices[0].message.content or ""
+    if not answer.strip():
+        raise RuntimeError("OpenAI returned an empty answer")
+
+    return {
+        "answer": answer,
+        "provider": "openai",
+        "model": response.model or model_name,
+        "input_tokens": input_tokens,
+        "visible_output_tokens": max(0, output_tokens - thinking_tokens),
+        "thinking_tokens": thinking_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def generate_with_gemini(gemini, prompt, model_name):
     response = gemini.models.generate_content(
-        model="gemini-3.6-flash",
+        model=model_name,
         contents=prompt
     )
 
@@ -483,7 +825,7 @@ def generate_with_gemini(gemini, prompt):
     return {
         "answer": response.text,
         "provider": "gemini",
-        "model": response.model_version or "gemini-3.6-flash",
+        "model": response.model_version or model_name,
         "input_tokens": input_tokens,
         "visible_output_tokens": visible_output_tokens,
         "thinking_tokens": thinking_tokens,
@@ -543,9 +885,12 @@ def chat(request: ChatRequest):
     request_started = time.perf_counter()
     model = app.state.embedding_model
     collection = app.state.collection
-    gemini = app.state.gemini_client
+    openai_client = app.state.openai_client
+    openai_model = app.state.openai_model
     groq_client = app.state.groq_client
     groq_model = app.state.groq_model
+    gemini = app.state.gemini_client
+    gemini_model = app.state.gemini_model
     redis_client = app.state.redis
     cache_collection = app.state.cache_collection
     # Keep both benchmark paths separate from normal app metrics.
@@ -580,8 +925,12 @@ def chat(request: ChatRequest):
     cache_lookup_time_ms = 0.0
 
     # Only normal/optimized traffic uses the semantic cache. The reranking
-    # benchmark modes always bypass cache so both paths call the LLM.
-    cache_enabled = request.benchmark_mode in ("off", "optimized")
+    # benchmark modes always bypass cache. Fallback demo mode also bypasses
+    # cache so a cached answer cannot hide the provider fallback demonstration.
+    cache_enabled = (
+        request.benchmark_mode in ("off", "optimized")
+        and app.state.demo_force_fallback == "off"
+    )
     if cache_enabled and not has_history and question_topic:
         cache_lookup_started = time.perf_counter()
         cached = find_cached_answer(
@@ -725,33 +1074,74 @@ def chat(request: ChatRequest):
         prompt_preparation_time_ms
     )
 
-    # Stage 4: Generate the answer with Gemini, falling back to Groq on rate limits.
+    # Stage 4: OpenAI primary -> Groq secondary -> Gemini final fallback.
+    # Set DEMO_FORCE_FALLBACK=groq to simulate OpenAI failing, or =gemini
+    # to simulate both OpenAI and Groq failing. This is a demo-only switch;
+    # with the value 'off', real provider calls determine the fallback path.
     llm_generation_started = time.perf_counter()
-    try:
-        # TEMPORARY TEST: simulate Gemini rate limiting
-        #raise Exception("429 RESOURCE_EXHAUSTED simulated")
+    provider_errors = []
+    provider_attempts = []
+    result = None
+    demo_force_fallback = app.state.demo_force_fallback
 
-        # Restore this line after testing:
-        result = generate_with_gemini(gemini, prompt)
+    providers = [
+        ("openai", lambda: generate_with_openai(
+            openai_client, openai_model, prompt
+        )),
+        ("groq", lambda: generate_with_groq(
+            groq_client, groq_model, prompt
+        )),
+        ("gemini", lambda: generate_with_gemini(
+            gemini, prompt, gemini_model
+        )),
+    ]
 
-    except Exception as error:
-        if not is_rate_limit_error(error):
-            raise HTTPException(
-                status_code=502,
-                detail=f"Gemini request failed: {str(error)}"
+    for provider_name, generate in providers:
+        should_force_failure = (
+            (demo_force_fallback == "groq" and provider_name == "openai")
+            or (
+                demo_force_fallback == "gemini"
+                and provider_name in ("openai", "groq")
             )
+        )
 
-        print("Gemini rate limit reached. Switching to Groq.")
+        if should_force_failure:
+            provider_attempts.append({
+                "provider": provider_name,
+                "status": "demo_forced_failure"
+            })
+            print(
+                f"[FALLBACK DEMO] Simulating {provider_name.capitalize()} failure."
+            )
+            continue
 
         try:
-            result = generate_with_groq(
-                groq_client, groq_model, prompt
+            result = generate()
+            provider_attempts.append({
+                "provider": provider_name,
+                "status": "success"
+            })
+            if provider_name != "openai":
+                print(f"{provider_name.capitalize()} fallback succeeded.")
+            break
+        except Exception as error:
+            provider_errors.append(f"{provider_name}: {error}")
+            provider_attempts.append({
+                "provider": provider_name,
+                "status": "failed"
+            })
+            retryable = is_retryable_provider_error(error)
+            print(
+                f"{provider_name.capitalize()} provider failed "
+                f"({'temporary failure' if retryable else 'non-retryable error'}); "
+                "trying the next configured provider."
             )
-        except Exception as groq_error:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Both Gemini and Groq failed. Groq error: {str(groq_error)}"
-            )
+
+    if result is None:
+        raise HTTPException(
+            status_code=502,
+            detail="All LLM providers failed. " + " | ".join(provider_errors)
+        )
 
     llm_generation_time_ms = (
         time.perf_counter() - llm_generation_started
@@ -799,7 +1189,7 @@ def chat(request: ChatRequest):
     )
 
     sources = list({
-        (item.get("filename"), item.get("page")): item
+        (item.get("document_id"), item.get("filename"), item.get("page")): item
         for item in metadata
     }.values())
 
@@ -832,6 +1222,8 @@ def chat(request: ChatRequest):
         "benchmark_mode": request.benchmark_mode if request.benchmark_mode != "off" else "normal",
         "provider": provider,
         "model": model_used,
+        "provider_attempts": provider_attempts,
+        "fallback_demo_mode": demo_force_fallback,
         "sources": sources,
         "usage": {
             "provider": provider,
