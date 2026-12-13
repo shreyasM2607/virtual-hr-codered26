@@ -184,7 +184,15 @@ function Queue({ pending, decide }: { pending: Leave[]; decide: (id: number, sta
   </section>
 }
 
-type Message = { question: string; text: string; source?: string }
+type Message = {
+  question: string
+  text: string
+  source?: string
+  provider?: string
+  model?: string
+  usage?: { input_tokens?: number; output_tokens?: number; thinking_tokens?: number; total_tokens?: number; estimated_cost_usd?: number }
+  cache_hit?: boolean
+}
 type BackendMetrics = {
   chat_requests: number
   cache_hits: number
@@ -212,7 +220,25 @@ function Assistant({ messages, ask }: { messages: Message[]; ask: (question: str
       <div className="flex flex-wrap gap-2">{policies.slice(0, 3).map(p => <button key={p.prompt} onClick={() => ask(p.prompt)} className="button secondary max-w-full py-2 text-indigo-900">{p.prompt}</button>)}</div>
       <div ref={thread} role="log" aria-label="Policy conversation" className="mt-5 flex max-h-[440px] flex-col gap-5 overflow-y-auto py-1">{messages.map((m, i) => <div key={i} className="flex flex-col gap-3">
         <p className="ml-auto max-w-[86%] break-words rounded-xl rounded-tr-sm bg-[#3730A3] px-4 py-3 text-white">{m.question}</p>
-        <div className="flex items-start gap-2"><Tile icon="sparkles"/><div className="panel max-w-[88%] p-4"><p className="leading-relaxed">{m.text}</p>{m.source && <span className="badge indigo mt-3">Source: HR Handbook {m.source}</span>}</div></div>
+        <div className="flex items-start gap-2"><Tile icon="sparkles"/><div className="panel max-w-[88%] p-4">
+          <p className="leading-relaxed">{m.text}</p>
+          {(m.provider || m.model || m.usage || typeof m.cache_hit === 'boolean') && <div className="mt-3 flex flex-wrap gap-2">
+            {m.provider && <span className="badge indigo">{m.provider}</span>}
+            {m.model && <span className="badge">{m.model}</span>}
+            {typeof m.cache_hit === 'boolean' && <span className="badge">{m.cache_hit ? 'Semantic cache hit' : 'LLM response'}</span>}
+          </div>}
+          {m.usage && <div className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
+            <p className="mb-2 font-semibold text-slate-700">Token usage</p>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {typeof m.usage.input_tokens === 'number' && <span>Input: {m.usage.input_tokens}</span>}
+              {typeof m.usage.output_tokens === 'number' && <span>Output: {m.usage.output_tokens}</span>}
+              {typeof m.usage.thinking_tokens === 'number' && <span>Thinking: {m.usage.thinking_tokens}</span>}
+              {typeof m.usage.total_tokens === 'number' && <span>Total: {m.usage.total_tokens}</span>}
+            </div>
+            {typeof m.usage.estimated_cost_usd === 'number' && <p className="mt-2 font-medium text-slate-700">Estimated cost: ${m.usage.estimated_cost_usd.toFixed(6)} USD</p>}
+          </div>}
+          {m.source && <span className="badge indigo mt-3">Source: HR Handbook {m.source}</span>}
+        </div></div>
       </div>)}</div>
     </div>
     <form onSubmit={submit} className="border-t border-slate-200 p-4"><div className="flex gap-2"><span className="energy-field min-w-0 flex-1"><input aria-label="Your policy question" className="control block w-full" placeholder="Ask about an HR policy…" value={draft} onChange={e => setDraft(e.target.value)} maxLength={500}/></span><button type="submit" className="button primary" disabled={!draft.trim()} aria-label="Send question"><Icon name="send" size={18}/></button></div><p className="mt-2 text-sm muted">Connected to the HR policy assistant · Answers retrieved from your uploaded handbook.</p></form>
@@ -353,6 +379,10 @@ export default function App() {
         question,
         text: data.answer ?? 'No answer was returned by the assistant.',
         source: sourcePages.join(', '),
+        provider: data.provider,
+        model: data.model,
+        usage: data.usage,
+        cache_hit: data.cache_hit,
       }])
     } catch (error) {
       setMessages(previous => [...previous, {
